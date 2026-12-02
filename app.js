@@ -83,10 +83,9 @@ const modalCopyBtn = document.getElementById('modalCopyBtn');
 // ==========================================
 // Google Identity Services (GIS) 認証処理 & 自動再接続（永続化強化版）
 // ==========================================
-function initGoogleAuth() {
-  // まず即座にローカルキャッシュから復元（SDKの読み込みを待たない）
-  restoreLocalSession();
+let isSyncInProgress = false;
 
+function initGoogleAuth() {
   if (typeof google === 'undefined') {
     setTimeout(initGoogleAuth, 300);
     return;
@@ -99,9 +98,27 @@ function initGoogleAuth() {
       callback: async (tokenResponse) => {
         if (tokenResponse.error !== undefined) {
           console.warn('Google Auth callback error:', tokenResponse.error);
-          // サイレント更新が弾かれた場合でも、保存データを勝手に破棄しない
+          if (reloadBtn) reloadBtn.classList.remove('spinning');
+
+          // サイレント更新がブラウザにブロックされた場合
+          if (isSyncInProgress) {
+            isSyncInProgress = false;
+            const savedEmail = localStorage.getItem('syncshift_email');
+            // 記憶済みのアカウントがあれば、アカウント選択をスキップして直接認証ダイアログを開く
+            if (tokenResponse.error === 'interaction_required' || tokenResponse.error === 'login_required' || tokenResponse.error === 'consent_required') {
+              try {
+                tokenClient.requestAccessToken(savedEmail ? { hint: savedEmail } : { prompt: 'select_account' });
+                return;
+              } catch (e) {
+                console.warn('Fallback auth request failed', e);
+              }
+            }
+            showToast('認証が必要です。「Google連携」をタップしてください');
+          }
           return;
         }
+
+        isSyncInProgress = false;
         accessToken = tokenResponse.access_token;
         
         const expiresInMs = (tokenResponse.expires_in || 3600) * 1000;
@@ -113,14 +130,15 @@ function initGoogleAuth() {
         await fetchUserEmailAndSave();
 
         setConnectedUI();
-        showToast('⚡ Googleカレンダーと同期完了！');
-        
         await loadCalendarList();
         await loadCalendarEvents();
+
+        if (reloadBtn) reloadBtn.classList.remove('spinning');
+        showToast('⚡ Googleカレンダーと同期完了！');
       },
     });
 
-    // SDK初期化完了後のチェック
+    // SDK初期化完了後の自動ログインチェック
     checkAutoLogin();
   } catch (err) {
     console.error('Failed to init tokenClient', err);
@@ -210,7 +228,8 @@ function checkAutoLogin() {
     loadCalendarList();
     loadCalendarEvents();
   } else if (tokenClient && savedEmail) {
-    // 期限切れの場合: バックグラウンドでサイレント更新を試みる
+    // 期限切れの場合: 記憶済みメアドを指定してバックグラウンドでサイレント更新を試みる
+    accessToken = null;
     try {
       tokenClient.requestAccessToken({ prompt: '', hint: savedEmail });
     } catch (e) {
@@ -225,10 +244,9 @@ authBtn.addEventListener('click', () => {
     return;
   }
   const savedEmail = localStorage.getItem('syncshift_email');
-  const config = { prompt: accessToken ? '' : 'select_account' };
-  if (savedEmail) {
-    config.hint = savedEmail;
-  }
+  isSyncInProgress = true;
+  // 記憶済みのメアドがあればアカウント選択画面を出さずにそのアカウントを指定する
+  const config = savedEmail ? { hint: savedEmail } : { prompt: 'select_account' };
   tokenClient.requestAccessToken(config);
 });
 
@@ -245,12 +263,13 @@ async function performFullSync() {
   // トークンが生きているなら直接取得
   if (isTokenValid) {
     try {
-      await loadCalendarList();
-      await loadCalendarEvents();
-      showToast('⚡ 最新の予定に更新しました！');
+      const ok = await loadCalendarList();
+      if (ok) {
+        await loadCalendarEvents();
+        showToast('⚡ 最新の予定に更新しました！');
+      }
     } catch (err) {
       console.error('Fetch error with existing token', err);
-      // 万が一401なら再認証へフォールバック
       requestFreshTokenAndSync();
     } finally {
       if (reloadBtn) reloadBtn.classList.remove('spinning');
@@ -270,42 +289,17 @@ function requestFreshTokenAndSync() {
   }
 
   const savedEmail = localStorage.getItem('syncshift_email');
-  
-  // コールバックをセットして確実にデータを引く
-  const originalCallback = tokenClient.callback;
-  tokenClient.callback = async (tokenResponse) => {
-    tokenClient.callback = originalCallback;
+  isSyncInProgress = true;
 
-    if (tokenResponse.error !== undefined) {
-      console.error('Auth error:', tokenResponse.error);
-      if (reloadBtn) reloadBtn.classList.remove('spinning');
-      showToast('Google認証を完了してください');
-      return;
-    }
-
-    accessToken = tokenResponse.access_token;
-    const expiresInMs = (tokenResponse.expires_in || 3600) * 1000;
-    localStorage.setItem('syncshift_token', accessToken);
-    localStorage.setItem('syncshift_expire', (Date.now() + expiresInMs).toString());
-
-    setConnectedUI();
-    await loadCalendarList();
-    await loadCalendarEvents();
-
-    if (reloadBtn) reloadBtn.classList.remove('spinning');
-    showToast('⚡ 最新の予定に更新しました！');
-  };
-
-  const config = { prompt: '' };
-  if (savedEmail) {
-    config.hint = savedEmail;
-  }
-  
+  // 記憶済みメアドがあればアカウント選択画面を回避してそのままトークン更新を要求
+  const config = savedEmail ? { hint: savedEmail } : { prompt: 'select_account' };
   try {
     tokenClient.requestAccessToken(config);
   } catch (e) {
-    console.warn('requestAccessToken prompt failed, falling back to prompt: select_account', e);
-    tokenClient.requestAccessToken({ prompt: 'select_account', hint: savedEmail || '' });
+    isSyncInProgress = false;
+    if (reloadBtn) reloadBtn.classList.remove('spinning');
+    console.warn('requestAccessToken failed', e);
+    showToast('再認証に失敗しました。「Google連携」をお試しください');
   }
 }
 
@@ -317,14 +311,14 @@ if (reloadBtn) {
 
 // カレンダー一覧の読み込み（複数対応）
 async function loadCalendarList() {
-  if (!accessToken) return;
+  if (!accessToken) return false;
   try {
     const res = await fetch('https://www.googleapis.com/calendar/v3/users/me/calendarList', {
       headers: { Authorization: `Bearer ${accessToken}` }
     });
     if (res.status === 401) {
       handleAuthExpired();
-      return;
+      return false;
     }
     const data = await res.json();
     if (data.items && data.items.length > 0) {
@@ -351,19 +345,20 @@ async function loadCalendarList() {
       renderCalDropdown();
       updateCalFilterUI();
     }
+    return true;
   } catch (err) {
     console.error('Failed to load calendars', err);
+    return false;
   }
 }
 
 // 認証が期限切れだった場合の自動ハンドラ
 function handleAuthExpired() {
-  console.warn('Access token expired. Requesting silent refresh or prompt.');
-  const savedEmail = localStorage.getItem('syncshift_email');
-  if (tokenClient && savedEmail) {
-    // サイレント更新を試行
-    tokenClient.requestAccessToken({ prompt: '', hint: savedEmail });
-  }
+  console.warn('Access token expired (401).');
+  accessToken = null;
+  localStorage.removeItem('syncshift_token');
+  localStorage.removeItem('syncshift_expire');
+  showToast('認証の有効期限が切れました。「🔄 再同期」をタップしてください');
 }
 
 function getFallbackColor(idx) {
@@ -444,10 +439,15 @@ async function loadCalendarEvents() {
   timeMax.setHours(23, 59, 59, 999);
 
   try {
+    let hasAuthError = false;
     const fetchPromises = selectedCalendarIds.map(async (calId) => {
       const calObj = allCalendars.find(c => c.id === calId);
       const url = `https://www.googleapis.com/calendar/v3/calendars/${encodeURIComponent(calId)}/events?timeMin=${timeMin.toISOString()}&timeMax=${timeMax.toISOString()}&singleEvents=true&orderBy=startTime`;
       const res = await fetch(url, { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (res.status === 401) {
+        hasAuthError = true;
+        return [];
+      }
       if (!res.ok) return [];
       const data = await res.json();
       return (data.items || []).map(item => ({
@@ -459,6 +459,12 @@ async function loadCalendarEvents() {
     });
 
     const results = await Promise.all(fetchPromises);
+    if (hasAuthError) {
+      // 401時はキャッシュ済みの予定データを消さずに保持し、再同期を案内する
+      handleAuthExpired();
+      return;
+    }
+
     const allItems = results.flat();
 
     calendarEvents = [];
@@ -1321,7 +1327,8 @@ nextWeekBtn.addEventListener('click', () => {
   if (accessToken) loadCalendarEvents();
 });
 
-// 初期化
+// 初期化（キャッシュは起動時に1回だけ即座に復元し、その後Google認証を初期化）
 initTimeLabels();
 renderWeek();
+restoreLocalSession();
 initGoogleAuth();
