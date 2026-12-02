@@ -625,10 +625,8 @@ function renderCommittedEventsForDay(colEl, dateStr) {
       <div style="font-size:0.65rem;">${formatTime(startSlots)} - ${formatTime(startSlots + durationSlots)}</div>
     `;
     
-    // タップで詳細＆削除モーダルを開く（PCクリック & スマホ直接タッチ両対応）
-    const handleBlockOpen = (e) => {
-      e.stopPropagation();
-      e.preventDefault();
+    // タップ・長押し（0.2秒）で詳細＆削除モーダルを開く
+    attachBlockInteraction(block, () => {
       openEditModal('committed', {
         id: evt.id,
         calId: evt.calId,
@@ -638,12 +636,6 @@ function renderCommittedEventsForDay(colEl, dateStr) {
         startSlot: startSlots,
         endSlot: startSlots + durationSlots - 1
       });
-    };
-
-    block.addEventListener('click', handleBlockOpen);
-    block.addEventListener('touchend', (e) => {
-      // スクロール中ではなく単純タップの場合のみ開く
-      handleBlockOpen(e);
     });
 
     colEl.appendChild(block);
@@ -675,19 +667,67 @@ function renderPendingSchedulesForDay(colEl, dateStr) {
       <div style="font-size:0.65rem;">${startTimeStr} - ${endTimeStr}</div>
     `;
     
-    // タップで編集・削除モーダルを開く（PCクリック & スマホ直接タッチ両対応）
-    const handlePendingOpen = (e) => {
-      e.stopPropagation();
-      e.preventDefault();
+    // タップ・長押し（0.2秒）で編集・削除モーダルを開く
+    attachBlockInteraction(block, () => {
       openEditModal('edit', p);
-    };
-
-    block.addEventListener('click', handlePendingOpen);
-    block.addEventListener('touchend', (e) => {
-      handlePendingOpen(e);
     });
 
     colEl.appendChild(block);
+  });
+}
+
+/**
+ * 予定ブロックのインタラクション設定（スワイプ・スクロール誤爆防止のため、スマホでは0.2秒ホールドで開く）
+ */
+function attachBlockInteraction(block, openHandler) {
+  let blockTouchStartX = 0;
+  let blockTouchStartY = 0;
+  let blockHoldTimer = null;
+  let openedByTouch = false;
+
+  block.addEventListener('touchstart', (e) => {
+    const touch = e.touches[0];
+    blockTouchStartX = touch.clientX;
+    blockTouchStartY = touch.clientY;
+    openedByTouch = false;
+
+    if (blockHoldTimer) clearTimeout(blockHoldTimer);
+    blockHoldTimer = setTimeout(() => {
+      blockHoldTimer = null;
+      openedByTouch = true;
+      openHandler();
+    }, 200);
+  }, { passive: true });
+
+  block.addEventListener('touchmove', (e) => {
+    if (!blockHoldTimer) return;
+    const touch = e.touches[0];
+    if (Math.abs(touch.clientX - blockTouchStartX) > 12 || Math.abs(touch.clientY - blockTouchStartY) > 12) {
+      clearTimeout(blockHoldTimer);
+      blockHoldTimer = null;
+    }
+  }, { passive: true });
+
+  const cancelTouchHold = (e) => {
+    if (blockHoldTimer) {
+      clearTimeout(blockHoldTimer);
+      blockHoldTimer = null;
+    }
+    if (openedByTouch) {
+      e.preventDefault();
+    }
+  };
+
+  block.addEventListener('touchend', cancelTouchHold);
+  block.addEventListener('touchcancel', cancelTouchHold);
+
+  block.addEventListener('click', (e) => {
+    if (openedByTouch) {
+      openedByTouch = false;
+      return;
+    }
+    e.stopPropagation();
+    openHandler();
   });
 }
 
@@ -827,12 +867,13 @@ window.addEventListener('mouseup', () => {
 
 // タッチ操作（スマホ用：左右スワイプ＆スクロール優先）
 gridBody.addEventListener('touchstart', (e) => {
-  if (e.target.closest('.del-btn') || e.target.closest('.committed-block') || e.target.closest('.pending-block')) return;
-
   const touch = e.touches[0];
   touchOriginX = touch.clientX;
   touchOriginY = touch.clientY;
   isTouchSelectionActive = false;
+
+  // 既存ブロック上からの開始時はスワイプ判定用の座標のみ記録し、新規時間選択は起動しない
+  if (e.target.closest('.del-btn') || e.target.closest('.committed-block') || e.target.closest('.pending-block')) return;
 
   const point = getSlotAndDayFromPoint(touch.clientX, touch.clientY);
   if (!point) return;
