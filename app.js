@@ -683,47 +683,46 @@ function attachBlockInteraction(block, openHandler) {
   let blockTouchStartX = 0;
   let blockTouchStartY = 0;
   let blockHoldTimer = null;
-  let openedByTouch = false;
+  let lastTouchEndTime = 0;
 
   block.addEventListener('touchstart', (e) => {
     const touch = e.touches[0];
     blockTouchStartX = touch.clientX;
     blockTouchStartY = touch.clientY;
-    openedByTouch = false;
 
     if (blockHoldTimer) clearTimeout(blockHoldTimer);
     blockHoldTimer = setTimeout(() => {
       blockHoldTimer = null;
-      openedByTouch = true;
+      lastTouchEndTime = Date.now();
       openHandler();
-    }, 200);
+    }, 250);
   }, { passive: true });
 
   block.addEventListener('touchmove', (e) => {
     if (!blockHoldTimer) return;
     const touch = e.touches[0];
-    if (Math.abs(touch.clientX - blockTouchStartX) > 12 || Math.abs(touch.clientY - blockTouchStartY) > 12) {
+    if (Math.abs(touch.clientX - blockTouchStartX) > 10 || Math.abs(touch.clientY - blockTouchStartY) > 10) {
       clearTimeout(blockHoldTimer);
       blockHoldTimer = null;
     }
   }, { passive: true });
 
-  const cancelTouchHold = (e) => {
+  const cancelTouchHold = () => {
+    lastTouchEndTime = Date.now();
     if (blockHoldTimer) {
       clearTimeout(blockHoldTimer);
       blockHoldTimer = null;
-    }
-    if (openedByTouch) {
-      e.preventDefault();
     }
   };
 
   block.addEventListener('touchend', cancelTouchHold);
   block.addEventListener('touchcancel', cancelTouchHold);
 
+  // PCマウスクリック用（スマホのタッチ直後に飛んでくる擬似clickは完全に無視する）
   block.addEventListener('click', (e) => {
-    if (openedByTouch) {
-      openedByTouch = false;
+    if (Date.now() - lastTouchEndTime < 700) {
+      e.preventDefault();
+      e.stopPropagation();
       return;
     }
     e.stopPropagation();
